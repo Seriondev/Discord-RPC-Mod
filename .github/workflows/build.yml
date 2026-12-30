@@ -1,0 +1,127 @@
+name: Build VizkoRPC v1
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+
+      - name: Tulis source
+        run: |
+          mkdir -p src/main/java/vizko/rpc src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'vizkorpc'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.11-SNAPSHOT' }
+          version = '1'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.17.2'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "vizkorpc",
+            "version": "1",
+            "name": "VizkoRPC",
+            "environment": "client",
+            "entrypoints": { "client": ["vizko.rpc.VizkoRpc"] },
+            "depends": { "minecraft": "1.21.10", "fabricloader": ">=0.17.0" }
+          }
+          EOF
+
+          cat > src/main/java/vizko/rpc/VizkoRpc.java <<'EOF'
+          package vizko.rpc;
+
+          import java.net.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.Minecraft;
+
+          public class VizkoRpc implements ClientModInitializer {
+              private boolean showIp = false;
+
+              @Override
+              public void onInitializeClient() {
+                  loadConfig();
+                  Thread t = new Thread(this::loop, "VizkoRPC");
+                  t.setDaemon(true);
+                  t.start();
+              }
+
+              private void loadConfig() {
+                  Path p = FabricLoader.getInstance().getConfigDir().resolve("vizkorpc.txt");
+                  try {
+                      if (!Files.exists(p)) Files.writeString(p, "showIp=false\n");
+                      showIp = Files.readString(p).contains("showIp=true");
+                  } catch (Exception e) {
+                      System.out.println("[VizkoRPC] config: " + e);
+                  }
+              }
+
+              private void loop() {
+                  try (DatagramSocket socket = new DatagramSocket()) {
+                      InetAddress local = InetAddress.getByName("127.0.0.1");
+                      while (true) {
+                          Minecraft mc = Minecraft.getInstance();
+                          mc.execute(() -> send(mc, socket, local));
+                          Thread.sleep(5000);
+                      }
+                  } catch (Exception e) {
+                      System.out.println("[VizkoRPC] stop: " + e);
+                  }
+              }
+
+              private void send(Minecraft mc, DatagramSocket socket, InetAddress local) {
+                  var server = mc.getCurrentServer();
+                  String state = mc.level == null ? "menu"
+                          : server == null ? "singleplayer" : "multiplayer";
+                  String name = "", ip = "";
+                  if (state.equals("multiplayer")) {
+                      name = server.name;
+                      if (showIp) ip = server.ip;
+                  }
+                  String icon = ip.isEmpty() ? "" : "https://api.mcsrvstat.us/icon/" + ip;
+                  String json = "{\"state\":\"" + state + "\",\"name\":\"" + esc(name)
+                          + "\",\"ip\":\"" + esc(ip) + "\",\"icon\":\"" + esc(icon) + "\"}";
+                  byte[] data = json.getBytes(StandardCharsets.UTF_8);
+                  try {
+                      socket.send(new DatagramPacket(data, data.length, local, 47474));
+                  } catch (Exception ignored) {
+                      // APK penerima belum jalan
+                  }
+              }
+
+              private static String esc(String s) {
+                  return s.replace("\\", "\\\\").replace("\"", "\\\"");
+              }
+          }
+          EOF
+
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizkorpc-v1
+          path: build/libs/*.jar
